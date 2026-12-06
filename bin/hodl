@@ -1,0 +1,2287 @@
+#!/usr/bin/env python3
+"""hodl — bitcoin price, your positions, and the daily digest.
+
+One fetcher for two surfaces: the Omarchy shell plugin shells out to this for
+every number it shows, and the same commands work in a terminal. Every source
+is cached on disk with its own TTL, so the shell can poll once a minute
+without hammering an API that only changes hourly, and a cold panel paints
+last-known values instead of dashes.
+
+Public APIs, no keys, stdlib only.
+"""
+
+import argparse
+import contextlib
+import ctypes
+import errno
+import fcntl
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+DATA_DIR = os.environ.get("HODL_DATA_DIR", os.path.join(HOME, ".local", "share", "omarchy-hodl"))
+STATE_DIR = os.environ.get("HODL_STATE_DIR", os.path.join(HOME, ".local", "state", "omarchy-hodl"))
+POSITIONS_FILE = os.path.join(DATA_DIR, "positions.json")
+
+USER_AGENT = "omarchy-hodl/1.0 (+https://omarchy.org)"
+TIMEOUT = 12
+
+# A socket timeout only limits one blocking operation. These command budgets
+# cap the complete operation, including DNS, redirects, sequential feeds and
+# image conversion. The QML side has a slightly longer watchdog as a second
+# line of defence.
+COMMAND_DEADLINES = {
+    "add": 45,
+    "candles": 45,
+    "fetch": 45,
+    "list": 10,
+    "mantra": 45,
+    "news": 90,
+    "price": 45,
+    "rm": 10,
+    "shell-state": 10,
+    "status": 45,
+}
+DEFAULT_DEADLINE = 45
+MAX_STDOUT_BYTES = 256_000
+
+# Every response is bounded. JSON from these APIs is a few kilobytes; a body
+# that runs past this is either broken or hostile, and reading it into memory
+# is not something a bar widget should do either way.
+MAX_RESPONSE_BYTES = 1_000_000
+MAX_HTTP_BYTES = 4_000_000
+MAX_REDIRECTS = 4
+
+# Local files are hostile inputs too: they can be replaced while the shell is
+# not running, or be inherited from an older install. Each class of file has
+# a finite budget before JSON parsing starts.
+MAX_STATE_FILE_BYTES = 2_000_000
+MAX_POSITIONS_FILE_BYTES = 512_000
+MAX_SHELL_STATE_BYTES = 8_192
+MAX_PACKAGED_FILE_BYTES = 256_000
+
+MAX_POSITIONS = 500
+MAX_CANDLES = 500
+MAX_HEADLINES = 12
+MAX_FEED_ITEMS = 64
+MAX_TITLE_CHARS = 320
+MAX_URL_CHARS = 2_048
+MAX_NOTE_CHARS = 240
+MAX_ID_CHARS = 64
+
+CURRENCIES = ("usd", "eur", "gbp", "chf", "jpy", "cad", "aud", "mxn", "ars", "brl")
+
+# Per-source TTLs, each set to the speed of the thing it describes. The price
+# ticks all day; the fear & greed index is published once every 24h; a block
+# arrives every ten minutes; a year of candles does not change in an hour.
+TTL_MARKET = 45
+TTL_FNG = 3600
+TTL_NETWORK = 600
+TTL_NEWS = 1800
+
+# Candles by window. Switching ranges twice in a row must not cost two
+# requests — that is what burns a free rate limit.
+TTL_CANDLES = {1: 300, 7: 900, 14: 1800, 30: 3600, 90: 21600, 180: 43200, 365: 43200}
+
+def candles_ttl(days):
+    return TTL_CANDLES.get(int(days), 3600)
+
+# CoinGecko's free tier is a handful of calls per minute per IP, shared with
+# every other tool on this machine. Two guards: never fire two calls at the
+# same host back to back, and stand down for a while once it says 429.
+MIN_SPACING = {"api.coingecko.com": 4.0}
+BACKOFF_STEPS = [45, 120, 300, 600, 900]
+
+
+class RateLimited(Exception):
+    """The host asked us to stop. Carries how long is left on the clock."""
+
+    def __init__(self, host, seconds):
+        super().__init__("rate limited by %s, %ds left" % (host, seconds))
+        self.host = host
+        self.seconds = int(seconds)
+
+SATS = 100_000_000
+HALVING_INTERVAL = 210_000
+
+FEEDS = [
+    ("Cointelegraph", "https://cointelegraph.com/rss/tag/bitcoin", False),
+    ("Decrypt", "https://decrypt.co/feed", True),
+    ("Bitcoin.com", "https://news.bitcoin.com/feed/", True),
+    ("Bitcoin Magazine", "https://bitcoinmagazine.com/feed", False),
+]
+
+# Feeds that cover the whole market get filtered down to the stories that are
+# actually about bitcoin. Even a bitcoin-tagged feed carries the occasional
+# altcoin story, so a headline that names another coin without naming bitcoin
+# is dropped everywhere — this digest has one subject.
+BTC_WORDS = re.compile(r"\b(bitcoin|btc|satoshi|sats|halving|lightning|mempool|hashrate|miner|mining|ordinals?|taproot|microstrategy|strategy|saylor|self-custody)\b", re.I)
+ALT_WORDS = re.compile(r"\b(xrp|ripple|solana|sol|ethereum|eth|dogecoin|doge|cardano|ada|zcash|zec|bnb|tron|trx|shiba|memecoins?|altcoins?|nft|stablecoins?)\b", re.I)
+
+
+def is_bitcoin_story(title):
+    names_btc = re.search(r"\b(bitcoin|btc|satoshi|sats?)\b", title, re.I)
+    if ALT_WORDS.search(title) and not names_btc:
+        return False
+    return bool(BTC_WORDS.search(title))
+
+
+# ------------------------------------------------------------------ plumbing
+
+# The book records how much bitcoin the user holds and what they paid. That
+# is nobody else's business on a shared machine, so it is created private and
+# any directory inherited from an older version is tightened on the way past.
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+
+class UnsafePath(Exception):
+    """A path this program will not write through."""
+
+
+class OutputTooLarge(Exception):
+    """A command tried to emit more than the shell will accept."""
+
+
+class DeadlineExceeded(BaseException):
+    """The complete command budget expired."""
+
+
+class Terminated(BaseException):
+    """The supervising shell asked this process to stop."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+_deadline_at = None
+_guarded_process = False
+_guarded_reaper_pid = 0
+_subreaper_enabled = False
+
+
+def _deadline_alarm(_signum, _frame):
+    raise DeadlineExceeded()
+
+
+def _termination_requested(signum, _frame):
+    if _guarded_process:
+        _signal_guarded_tree(signum)
+    # Raising instead of exiting in the handler still runs temporary-file and
+    # child-process finally blocks before the helper returns to Quickshell.
+    raise Terminated(signum)
+
+
+def _signal_guarded_tree(signum):
+    """Signal the isolated QML process group and leave a KILL escalator."""
+    global _guarded_reaper_pid
+    process_group = os.getpgrp()
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    # Ignore the group signal in this process while it unwinds; every child
+    # keeps the original disposition. Further TERM requests are harmless.
+    signal.signal(signum, signal.SIG_IGN)
+    read_fd = write_fd = None
+    try:
+        read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(read_fd)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                os.setsid()
+                devnull = os.open(os.devnull, os.O_RDWR)
+                for fd in (0, 1, 2):
+                    os.dup2(devnull, fd)
+                if devnull > 2:
+                    os.close(devnull)
+                os.write(write_fd, b"1")
+                os.close(write_fd)
+                time.sleep(1.2)
+                try:
+                    os.killpg(process_group, signal.SIGKILL)
+                except OSError:
+                    pass
+            finally:
+                os._exit(0)
+        _guarded_reaper_pid = child
+        os.close(write_fd)
+        write_fd = None
+        # Do not send TERM until the escalator has left the target group.
+        os.read(read_fd, 1)
+    except OSError:
+        pass
+    finally:
+        if read_fd is not None:
+            os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
+    try:
+        os.killpg(process_group, signum)
+    except OSError:
+        pass
+
+
+def start_deadline(seconds):
+    """Arm a monotonic end-to-end command deadline."""
+    global _deadline_at
+    seconds = max(0.01, float(seconds))
+    _deadline_at = time.monotonic() + seconds
+    signal.signal(signal.SIGALRM, _deadline_alarm)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+
+
+def clear_deadline():
+    global _deadline_at
+    _deadline_at = None
+    signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def deadline_remaining(limit=None):
+    """Seconds left, optionally capped for one socket/process operation."""
+    if _deadline_at is None:
+        return float(limit if limit is not None else DEFAULT_DEADLINE)
+    left = _deadline_at - time.monotonic()
+    if left <= 0:
+        raise DeadlineExceeded()
+    return min(left, float(limit)) if limit is not None else left
+
+
+def _enter_guarded_process_group():
+    """Give a QML-launched helper a process group safe for watchdog signals."""
+    global _guarded_process
+    # Some launchers already make the child a group leader. Otherwise setsid
+    # detaches it from Quickshell's group and makes PID == PGID.
+    if os.getpgrp() != os.getpid():
+        os.setsid()
+    if os.getpgrp() != os.getpid():
+        raise UnsafePath("helper process group was not isolated")
+    _guarded_process = True
+
+
+def _private_dir(path):
+    """Open a private directory and return a descriptor held by the caller.
+
+    `os.stat`/`os.chmod` follow links, so a pre-positioned symlink here would
+    have moved the permission change — or a later write — onto whatever it
+    pointed at. The directory is opened with O_NOFOLLOW|O_DIRECTORY and every
+    check and fix happens on that descriptor, which closes the gap between
+    looking and acting as well.
+    """
+    try:
+        os.makedirs(path, mode=DIR_MODE, exist_ok=True)
+    except OSError as exc:
+        raise UnsafePath("%s cannot be created (%s)" % (path, exc)) from None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise UnsafePath("%s is not a usable directory (%s)" % (path, exc)) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise UnsafePath("%s is not a directory" % path)
+        if info.st_uid != os.geteuid():
+            raise UnsafePath("%s is not owned by the current user" % path)
+        if (info.st_mode & 0o777) != DIR_MODE:
+            os.fchmod(fd, DIR_MODE)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _private_parent(path):
+    directory = os.path.abspath(os.path.dirname(path) or ".")
+    name = os.path.basename(path)
+    if not name or name in (".", "..") or os.sep in name:
+        raise UnsafePath("%s has no safe filename" % path)
+    return _private_dir(directory), name
+
+
+def _open_regular_at(dir_fd, name, path, max_bytes, writable=False):
+    flags = os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags |= os.O_RDWR if writable else os.O_RDONLY
+    fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise UnsafePath("%s is not a regular file" % path)
+        if info.st_uid != os.geteuid():
+            raise UnsafePath("%s is not owned by the current user" % path)
+        if info.st_nlink != 1:
+            raise UnsafePath("%s has more than one hard link" % path)
+        if info.st_size > max_bytes:
+            raise ValueError("%s exceeds %d bytes" % (path, max_bytes))
+        if (info.st_mode & 0o777) != FILE_MODE:
+            os.fchmod(fd, FILE_MODE)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_capped_fd(fd, max_bytes):
+    chunks = []
+    total = 0
+    while total <= max_bytes:
+        chunk = os.read(fd, min(65_536, max_bytes + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > max_bytes:
+        raise ValueError("file exceeds %d bytes" % max_bytes)
+    return b"".join(chunks)
+
+
+def _read_bytes_at(dir_fd, name, path, max_bytes):
+    fd = _open_regular_at(dir_fd, name, path, max_bytes)
+    try:
+        return _read_capped_fd(fd, max_bytes)
+    finally:
+        os.close(fd)
+
+
+def tighten_file(path, mode=None):
+    """Fix the mode of a regular file, never following a link to get there."""
+    want = FILE_MODE if mode is None else mode
+    try:
+        dir_fd, name = _private_parent(path)
+    except OSError:
+        return
+    try:
+        try:
+            fd = _open_regular_at(dir_fd, name, path, MAX_STATE_FILE_BYTES)
+        except (OSError, UnsafePath, ValueError):
+            return
+        try:
+            if (os.fstat(fd).st_mode & 0o777) != want:
+                os.fchmod(fd, want)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def read_text_nofollow(path, max_bytes=MAX_STATE_FILE_BYTES):
+    """Read an owned regular file through its held parent directory."""
+    dir_fd, name = _private_parent(path)
+    try:
+        data = _read_bytes_at(dir_fd, name, path, max_bytes)
+    finally:
+        os.close(dir_fd)
+    return data.decode("utf-8")
+
+
+@contextlib.contextmanager
+def exclusive_file_lock(path):
+    """Serialize read-modify-write operations using a private sibling file."""
+    dir_fd, name = _private_parent(path)
+    lock_name = ".%s.lock" % name
+    fd = None
+    try:
+        fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK
+                     | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     FILE_MODE, dir_fd=dir_fd)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1):
+            raise UnsafePath("%s is not a private regular lock file" % lock_name)
+        if (info.st_mode & 0o777) != FILE_MODE:
+            os.fchmod(fd, FILE_MODE)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
+
+
+def ensure_dirs():
+    for path in (DATA_DIR, STATE_DIR):
+        os.close(_private_dir(path))
+
+
+# ---------------------------------------------------------------- addresses
+#
+# Thumbnail URLs come out of RSS feeds, which are written by other people. A
+# feed can therefore ask this machine to fetch http://127.0.0.1:8080/... , the
+# router at 192.168.1.1, or the 169.254.169.254 metadata address — from inside
+# the network, where those services answer. Every URL is resolved and every
+# resolved address checked before a connection is made, and a redirect is only
+# followed after the same check runs again on the new hop.
+
+class BlockedAddress(Exception):
+    """The URL resolved somewhere this program will not connect to."""
+
+
+def _is_public(ip):
+    return (ip.is_global and not ip.is_multicast and not ip.is_unspecified
+            and not getattr(ip, "is_site_local", False))
+
+
+def resolve_public(url):
+    """Resolve a URL's host and return one vetted address, or raise."""
+    parts = urllib.parse.urlsplit(url)
+    # https only. Every API and feed this plugin uses is https, and so is
+    # every thumbnail the feeds have offered — an image fetched in the clear
+    # can be swapped in flight, and those bytes go on to be decoded.
+    if parts.scheme != "https":
+        raise BlockedAddress("scheme %r is not allowed; https only" % parts.scheme)
+    if parts.username is not None or parts.password is not None:
+        raise BlockedAddress("URL credentials are not allowed")
+    host = _canonical_dns_host(parts.hostname)
+    if not host:
+        raise BlockedAddress("no host in %r" % url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise BlockedAddress("cannot resolve %s: %s" % (host, exc)) from None
+    if not infos:
+        raise BlockedAddress("%s resolved to nothing" % host)
+    # Every address has to be public, not just the one we happen to use: a
+    # host that answers with both a public and a loopback record is exactly
+    # the case worth refusing.
+    addresses = [ipaddress.ip_address(info[4][0]) for info in infos]
+    for ip in addresses:
+        if not _is_public(ip):
+            raise BlockedAddress("%s resolves to non-public address %s" % (host, ip))
+    return host, addresses[0]
+
+
+def _canonical_dns_host(host):
+    """Return the case-insensitive ASCII form used by DNS and TLS clients."""
+    if not isinstance(host, str):
+        return ""
+    try:
+        return host.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return ""
+
+
+@contextlib.contextmanager
+def pinned_dns(host, ip):
+    """Force one hostname to the address that was just vetted.
+
+    Without this there is a window between the check and the connection in
+    which DNS can answer differently — the rebinding trick that defeats a
+    plain resolve-then-connect. TLS still sees the real hostname, so
+    certificate verification is unaffected. Single-threaded program, so
+    swapping the resolver for the duration of one request is safe.
+    """
+    real = socket.getaddrinfo
+    canonical_host = _canonical_dns_host(host)
+
+    def resolver(node, service, *args, **kwargs):
+        try:
+            node_text = node.decode("ascii") if isinstance(node, bytes) else node
+        except UnicodeError:
+            raise socket.gaierror(socket.EAI_NONAME, "unvetted hostname") from None
+        if _canonical_dns_host(node_text) == canonical_host:
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            port = service if isinstance(service, int) else 0
+            return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(ip), port))]
+        raise socket.gaierror(socket.EAI_NONAME, "unvetted hostname")
+
+    socket.getaddrinfo = resolver
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = real
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Hands redirects back to the caller so each hop can be vetted."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Environment proxies would resolve and connect to a different host than the
+# one vetted above, defeating destination pinning. HODL connects directly.
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects)
+
+
+def cooldown_state():
+    raw = read_json(cache_path("cooldown"), {})
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for host, entry in list(raw.items())[:64]:
+        if not isinstance(host, str) or len(host) > 255 or not isinstance(entry, dict):
+            continue
+        out[host] = {
+            "until": finite_number(entry.get("until"), 0, 10e10) or 0,
+            "level": finite_number(entry.get("level"), 0, len(BACKOFF_STEPS) - 1, True) or 0,
+            "last": finite_number(entry.get("last"), 0, 10e10) or 0,
+        }
+    return out
+
+
+def host_of(url):
+    return _canonical_dns_host(urllib.parse.urlsplit(url).hostname)
+
+
+def check_cooldown(url):
+    """Raise instead of calling a host that is still serving a penalty."""
+    host = host_of(url)
+    entry = cooldown_state().get(host)
+    if not entry:
+        return
+    left = float(entry.get("until", 0)) - time.time()
+    if left > 0:
+        raise RateLimited(host, left)
+
+
+def note_rate_limited(url, retry_after=None):
+    host = host_of(url)
+    state = cooldown_state()
+    entry = state.get(host) or {}
+    level = min(int(entry.get("level", 0)), len(BACKOFF_STEPS) - 1)
+    parsed_wait = finite_number(retry_after, 1, 86400) if retry_after else None
+    wait = parsed_wait if parsed_wait is not None else BACKOFF_STEPS[level]
+    state[host] = {"until": time.time() + wait, "level": min(level + 1, len(BACKOFF_STEPS) - 1),
+                   "last": time.time()}
+    atomic_write(cache_path("cooldown"), json.dumps(state))
+    return wait
+
+
+def note_success(url):
+    host = host_of(url)
+    state = cooldown_state()
+    entry = state.get(host) or {}
+    if entry.get("level"):
+        entry["level"] = 0
+        entry["until"] = 0
+    entry["last"] = time.time()
+    state[host] = entry
+    atomic_write(cache_path("cooldown"), json.dumps(state))
+
+
+def too_soon(url):
+    """Seconds still owed to a host's minimum spacing, or 0."""
+    host = host_of(url)
+    spacing = MIN_SPACING.get(host)
+    if not spacing:
+        return 0
+    last = float((cooldown_state().get(host) or {}).get("last", 0))
+    return max(0, spacing - (time.time() - last))
+
+
+def _read_capped(resp, max_bytes):
+    declared = resp.headers.get("Content-Length")
+    if declared:
+        try:
+            if int(declared) > max_bytes:
+                raise ValueError("response declares %s bytes, cap is %d" % (declared, max_bytes))
+        except (TypeError, ValueError) as exc:
+            if "cap is" in str(exc):
+                raise
+    # Small reads let the monotonic budget be checked between packets. The
+    # process-wide timer also interrupts a peer that trickles within each
+    # socket timeout and never gives this loop control back.
+    chunks = []
+    total = 0
+    while total <= max_bytes:
+        deadline_remaining()
+        wanted = min(65_536, max_bytes + 1 - total)
+        chunk = resp.read(wanted)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if len(chunk) < wanted:
+            break
+    if total > max_bytes:
+        raise ValueError("response exceeds %d bytes" % max_bytes)
+    return b"".join(chunks)
+
+
+def http_get(url, accept="application/json", max_bytes=None):
+    """Fetch a URL with a byte cap, vetted addresses and vetted redirects.
+
+    No caller can opt out of the cap: `max_bytes` only raises or lowers it.
+    """
+    cap = min(MAX_HTTP_BYTES, max(1, int(max_bytes or MAX_RESPONSE_BYTES)))
+    deadline_remaining()
+    check_cooldown(url)
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        deadline_remaining()
+        host, ip = resolve_public(current)
+        req = urllib.request.Request(current, headers={"User-Agent": USER_AGENT, "Accept": accept})
+        try:
+            with pinned_dns(host, ip):
+                with _opener.open(req, timeout=deadline_remaining(TIMEOUT)) as resp:
+                    body = _read_capped(resp, cap)
+            note_success(url)
+            return body
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                wait = note_rate_limited(url, exc.headers.get("Retry-After"))
+                raise RateLimited(host_of(url), wait) from None
+            if exc.code in (301, 302, 303, 307, 308):
+                location = exc.headers.get("Location")
+                exc.close()
+                if not location:
+                    raise BlockedAddress("redirect without a destination") from None
+                # Relative redirects are resolved against the hop we are on,
+                # and the next pass vets the result like any other URL.
+                current = urllib.parse.urljoin(current, location)
+                continue
+            raise
+    raise BlockedAddress("more than %d redirects" % MAX_REDIRECTS)
+
+
+def get_json(url):
+    data = json_loads(http_get(url).decode("utf-8"))
+    # CoinGecko answers a throttled request with HTTP 200 and the 429 buried
+    # in the body, so the status line alone never sees the rate limit.
+    if isinstance(data, dict) and isinstance(data.get("status"), dict):
+        code = data["status"].get("error_code")
+        if code in (429, "429"):
+            wait = note_rate_limited(url)
+            raise RateLimited(host_of(url), wait)
+    return data
+
+
+def _create_temp_at(dir_fd, suffix=".tmp"):
+    for _ in range(100):
+        name = ".hodl-%s%s" % (secrets.token_hex(12), suffix)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, FILE_MODE, dir_fd=dir_fd)
+            return fd, name
+        except FileExistsError:
+            continue
+    raise OSError("cannot allocate a temporary file")
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def atomic_write(path, text, max_bytes=MAX_STATE_FILE_BYTES):
+    """Write through a random descriptor-relative name in the held directory.
+
+    The old name was `<path>.tmp.<pid>` — predictable enough that a symlink
+    could be waiting there, and O_CREAT|O_TRUNC would have followed it and
+    truncated whatever it pointed at. The directory descriptor remains open
+    from creation through rename, so replacing the path cannot redirect any
+    part of the operation.
+    """
+    data = str(text).encode("utf-8")
+    if len(data) > max_bytes:
+        raise ValueError("write to %s exceeds %d bytes" % (path, max_bytes))
+    dir_fd, name = _private_parent(path)
+    fd = None
+    tmp = None
+    try:
+        fd, tmp = _create_temp_at(dir_fd)
+        _write_all(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp = None
+        os.fsync(dir_fd)
+    except BaseException:
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def _reject_json_constant(value):
+    raise ValueError("invalid JSON constant %s" % value)
+
+
+def json_loads(text):
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def read_json(path, fallback=None, max_bytes=MAX_STATE_FILE_BYTES):
+    try:
+        return json_loads(read_text_nofollow(path, max_bytes))
+    except (OSError, UnicodeError, ValueError, RecursionError, UnsafePath):
+        return fallback
+
+
+def cache_path(name):
+    if not re.fullmatch(r"[a-z0-9-]{1,80}", str(name)):
+        raise ValueError("invalid cache name")
+    return os.path.join(STATE_DIR, name + ".json")
+
+
+def output_bytes(text, max_bytes=MAX_STDOUT_BYTES):
+    data = str(text).encode("utf-8")
+    if len(data) > max_bytes:
+        raise OutputTooLarge("output exceeds %d bytes" % max_bytes)
+    return data
+
+
+def emit_text(text, max_bytes=MAX_STDOUT_BYTES):
+    data = output_bytes(str(text) + "\n", max_bytes)
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def emit_json(value, max_bytes=MAX_STDOUT_BYTES):
+    # ASCII escapes keep arbitrary SplitParser byte boundaries from splitting
+    # a UTF-8 codepoint before QML's JSON parser receives the complete string.
+    emit_text(json.dumps(value, ensure_ascii=True, allow_nan=False,
+                         separators=(",", ":")), max_bytes)
+
+
+def cached(name, ttl, producer, force=False, url_hint=None):
+    """Return a producer's value, reusing disk cache while it is fresh.
+
+    A failed refresh falls back to the stale entry rather than propagating the
+    error: a panel showing a five-minute-old price beats a panel showing an
+    exception, and `error` carries the reason for anyone who cares.
+    """
+    path = cache_path(name)
+    entry = read_json(path)
+    now = time.time()
+    has_cache = isinstance(entry, dict) and entry.get("value") is not None
+    fetched_at = finite_number(entry.get("fetched_at"), 0, now + 86400) if has_cache else None
+    fetched_at = fetched_at or 0
+    if not force and has_cache and now - fetched_at < ttl:
+        return entry["value"], fetched_at, ""
+    # Back-to-back calls to a spacing-limited host serve the stale copy rather
+    # than spend a request that would probably come back 429 anyway.
+    if has_cache and url_hint and too_soon(url_hint):
+        return entry["value"], fetched_at, ""
+    try:
+        value = producer()
+        atomic_write(path, json.dumps({"fetched_at": now, "value": value}, allow_nan=False))
+        return value, now, ""
+    except Exception as exc:  # noqa: BLE001 - any failure degrades to cache
+        if isinstance(entry, dict) and entry.get("value") is not None:
+            return entry["value"], fetched_at, describe_error(exc)
+        return None, 0, describe_error(exc)
+
+
+def describe_error(exc):
+    if isinstance(exc, BlockedAddress):
+        return "blocked destination"
+    if isinstance(exc, RateLimited):
+        return "rate limited, retry in %ds" % exc.seconds
+    if isinstance(exc, urllib.error.HTTPError):
+        return "HTTP %s" % exc.code
+    if isinstance(exc, urllib.error.URLError):
+        return "offline"
+    return exc.__class__.__name__
+
+
+def bounded_string(value, max_chars):
+    """Bound a string by its ensure_ascii JSON payload, not codepoint count."""
+    if not isinstance(value, str):
+        return ""
+    out = []
+    used = 0
+    for char in value:
+        codepoint = ord(char)
+        if char in ('"', "\\"):
+            cost = 2
+        elif 0x20 <= codepoint <= 0x7e:
+            cost = 1
+        elif codepoint <= 0xffff:
+            cost = 6
+        else:
+            cost = 12
+        if used + cost > max_chars:
+            break
+        out.append(char)
+        used += cost
+    return "".join(out)
+
+
+def finite_number(value, minimum=-1e18, maximum=1e18, integer=False):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < minimum or number > maximum:
+        return None
+    return int(number) if integer else number
+
+
+def safe_web_url(value, https_only=False):
+    value = bounded_string(value, MAX_URL_CHARS).strip()
+    if not value or any(char.isspace() for char in value):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return ""
+    schemes = ("https",) if https_only else ("http", "https")
+    return (value if parts.scheme.lower() in schemes and parts.hostname
+            and parts.username is None and parts.password is None else "")
+
+
+def normalize_market(data, currency):
+    if not isinstance(data, dict):
+        return {}
+    price = finite_number(data.get("price"), 0, 1e15)
+    if price is None or price <= 0:
+        return {}
+    out = {"currency": currency, "price": price}
+    for key in ("change1h", "change24h", "change7d", "change30d", "athChangePct"):
+        out[key] = finite_number(data.get(key), -1e9, 1e9)
+    for key in ("high24h", "low24h", "ath", "marketCap", "volume24h", "supply"):
+        out[key] = finite_number(data.get(key), 0, 1e30)
+    out["athDate"] = bounded_string(data.get("athDate"), 64)
+    out["lastUpdated"] = bounded_string(data.get("lastUpdated"), 64)
+    return out
+
+
+def normalize_fng(data):
+    if not isinstance(data, dict):
+        return {}
+    value = finite_number(data.get("value"), 0, 100, integer=True)
+    if value is None:
+        return {}
+    yesterday = finite_number(data.get("yesterday"), 0, 100, integer=True)
+    return {
+        "value": value,
+        "label": bounded_string(data.get("label"), 64),
+        "timestamp": finite_number(data.get("timestamp"), 0, 5e9, integer=True) or 0,
+        "nextUpdate": finite_number(data.get("nextUpdate"), 0, 86400 * 7, integer=True) or 0,
+        "yesterday": yesterday,
+    }
+
+
+def normalize_network(data):
+    if not isinstance(data, dict):
+        return {}
+    specs = {
+        "height": (0, 100_000_000, True),
+        "feeFast": (0, 100_000_000, False),
+        "feeHalfHour": (0, 100_000_000, False),
+        "feeHour": (0, 100_000_000, False),
+        "difficultyChange": (-100, 1_000_000, False),
+        "remainingBlocks": (0, 1_000_000, True),
+        "estimatedRetargetDate": (0, 10e15, False),
+        "hashrate": (0, 1e40, False),
+        "difficulty": (0, 1e40, False),
+    }
+    out = {}
+    for key, (low, high, integer) in specs.items():
+        number = finite_number(data.get(key), low, high, integer)
+        if number is not None:
+            out[key] = number
+    return out
+
+
+def normalize_candles(rows):
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for row in rows[:MAX_CANDLES]:
+        if not isinstance(row, list) or len(row) < 5:
+            continue
+        timestamp = finite_number(row[0], 0, 10e15, integer=True)
+        values = [finite_number(value, 0, 1e15) for value in row[1:5]]
+        if timestamp is None or any(value is None or value <= 0 for value in values):
+            continue
+        open_price, high, low, close = values
+        if high < max(values) or low > min(values):
+            continue
+        out.append([timestamp, open_price, high, low, close])
+    return out
+
+
+def normalize_headline(item):
+    if not isinstance(item, dict):
+        return None
+    title = bounded_string(item.get("title"), MAX_TITLE_CHARS).strip()
+    source = bounded_string(item.get("source"), 80).strip()
+    if not title or not source:
+        return None
+    return {
+        "source": source,
+        "title": title,
+        "link": safe_web_url(item.get("link")),
+        "image": safe_web_url(item.get("image"), https_only=True),
+        "published": bounded_string(item.get("published"), 128),
+        "ts": finite_number(item.get("ts"), 0, 5e9) or 0,
+    }
+
+
+def normalize_headlines(items):
+    out = []
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        normalized = normalize_headline(item)
+        if normalized:
+            out.append(normalized)
+        if len(out) >= MAX_HEADLINES:
+            break
+    return out
+
+
+# ------------------------------------------------------------------- sources
+
+def fetch_market(currency):
+    url = ("https://api.coingecko.com/api/v3/coins/markets?vs_currency=%s&ids=bitcoin"
+           "&price_change_percentage=1h,24h,7d,30d" % urllib.parse.quote(currency))
+    rows = get_json(url)
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise ValueError("empty market response")
+    row = rows[0]
+    market = normalize_market({
+        "currency": currency,
+        "price": row.get("current_price"),
+        "change1h": row.get("price_change_percentage_1h_in_currency"),
+        "change24h": row.get("price_change_percentage_24h_in_currency"),
+        "change7d": row.get("price_change_percentage_7d_in_currency"),
+        "change30d": row.get("price_change_percentage_30d_in_currency"),
+        "high24h": row.get("high_24h"),
+        "low24h": row.get("low_24h"),
+        "ath": row.get("ath"),
+        "athChangePct": row.get("ath_change_percentage"),
+        "athDate": row.get("ath_date"),
+        "marketCap": row.get("market_cap"),
+        "volume24h": row.get("total_volume"),
+        "supply": row.get("circulating_supply"),
+        "lastUpdated": row.get("last_updated"),
+    }, currency)
+    if not market:
+        raise ValueError("invalid market response")
+    return market
+
+
+def fetch_fng():
+    data = get_json("https://api.alternative.me/fng/?limit=2")
+    rows = data.get("data") if isinstance(data, dict) else []
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise ValueError("empty fng response")
+    out = {
+        "value": int(rows[0].get("value", 0)),
+        "label": rows[0].get("value_classification", ""),
+        "timestamp": int(rows[0].get("timestamp", 0)),
+        "nextUpdate": int(rows[0].get("time_until_update", 0) or 0),
+        "yesterday": None,
+    }
+    if len(rows) > 1 and isinstance(rows[1], dict):
+        out["yesterday"] = int(rows[1].get("value", 0))
+    out = normalize_fng(out)
+    if not out:
+        raise ValueError("invalid fng response")
+    return out
+
+
+def fetch_network():
+    out = {}
+    # Independent endpoints: one being down should not blank the other three.
+    try:
+        out["height"] = int(http_get("https://mempool.space/api/blocks/tip/height", "text/plain").decode().strip())
+    except Exception:
+        out["height"] = None
+    try:
+        fees = get_json("https://mempool.space/api/v1/fees/recommended")
+        out["feeFast"] = fees.get("fastestFee")
+        out["feeHalfHour"] = fees.get("halfHourFee")
+        out["feeHour"] = fees.get("hourFee")
+    except Exception:
+        pass
+    try:
+        adj = get_json("https://mempool.space/api/v1/difficulty-adjustment")
+        out["difficultyChange"] = adj.get("difficultyChange")
+        out["remainingBlocks"] = adj.get("remainingBlocks")
+        out["estimatedRetargetDate"] = adj.get("estimatedRetargetDate")
+    except Exception:
+        pass
+    try:
+        hr = get_json("https://mempool.space/api/v1/mining/hashrate/3d")
+        out["hashrate"] = hr.get("currentHashrate")
+        out["difficulty"] = hr.get("currentDifficulty")
+    except Exception:
+        pass
+    if not out:
+        raise ValueError("mempool unreachable")
+    return normalize_network(out)
+
+
+def fetch_candles(currency, days):
+    url = ("https://api.coingecko.com/api/v3/coins/bitcoin/ohlc?vs_currency=%s&days=%d"
+           % (urllib.parse.quote(currency), int(days)))
+    rows = get_json(url)
+    rows = normalize_candles(rows)
+    if not rows:
+        raise ValueError("empty ohlc response")
+    return rows
+
+
+THUMB_DIR = os.path.join(STATE_DIR, "thumbs")
+# Publishers ship 1.5MB article covers for a 44px thumbnail. Accept up to a
+# couple of megabytes, but publish only a small PNG that ImageMagick decoded
+# successfully under the limits below.
+MAX_THUMB_BYTES = 2_500_000
+THUMB_WIDTH = 200
+THUMB_HEIGHT = 200
+THUMB_MAX_AGE = 14 * 86400
+MAX_NORMALIZED_THUMB_BYTES = 512_000
+MAX_INPUT_IMAGE_DIMENSION = 4_096
+MAX_INPUT_IMAGE_AREA = 16_000_000
+IMAGE_TIMEOUT = 10
+MAGICK_BIN = "magick"
+IMAGE_CODERS = {".jpg": "jpeg", ".png": "png", ".webp": "webp", ".gif": "gif"}
+
+
+def item_image(item):
+    """The artwork a feed hangs off an item, in the order publishers use it."""
+    for node in item.iter():
+        tag = node.tag.split("}")[-1]
+        url = node.get("url") or node.get("href")
+        if not url:
+            continue
+        if tag == "thumbnail":
+            return safe_web_url(url, https_only=True)
+        kind = node.get("type", "") or ""
+        if tag in ("content", "enclosure") and (kind.startswith("image") or node.get("medium") == "image"):
+            return safe_web_url(url, https_only=True)
+    # Otherwise the first inline image in the summary markup.
+    for node in item.iter():
+        if node.tag.split("}")[-1] not in ("description", "encoded", "summary", "content"):
+            continue
+        markup = "".join(node.itertext())[:MAX_URL_CHARS * 4]
+        match = re.search(r'<img[^>]+src=["\']([^"\']+)', markup)
+        if match:
+            return safe_web_url(match.group(1), https_only=True)
+    return ""
+
+
+def prune_thumbs():
+    dir_fd = None
+    try:
+        dir_fd = _private_dir(THUMB_DIR)
+        cutoff = time.time() - THUMB_MAX_AGE
+        for name in os.listdir(dir_fd):
+            try:
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if info.st_mtime < cutoff:
+                    os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+    except (OSError, UnsafePath):
+        pass
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def sniff_image(data):
+    """Return the real extension of an image, or "" if it is not one.
+
+    The extension in a URL is a claim by whoever wrote the feed. Checking the
+    leading bytes means ImageMagick is only ever handed something that starts
+    like an image, and the cached file is named after what it actually is.
+    """
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ""
+
+
+def normalized_png_info(data):
+    """Return dimensions only for a complete, static, panel-sized PNG."""
+    if len(data) < 57 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    offset = 8
+    width = height = bit_depth = color_type = None
+    saw_idat = saw_iend = False
+    idat_ended = False
+    compressed = bytearray()
+    while offset + 12 <= len(data):
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        end = offset + 12 + length
+        if length > MAX_NORMALIZED_THUMB_BYTES or end > len(data):
+            return None
+        chunk_type = data[offset + 4:offset + 8]
+        if (len(chunk_type) != 4
+                or any(not (65 <= byte <= 90 or 97 <= byte <= 122) for byte in chunk_type)
+                or not 65 <= chunk_type[2] <= 90):
+            return None
+        payload = data[offset + 8:offset + 8 + length]
+        stored_crc = int.from_bytes(data[offset + 8 + length:end], "big")
+        if zlib.crc32(payload, zlib.crc32(chunk_type)) & 0xffffffff != stored_crc:
+            return None
+
+        if offset == 8:
+            if chunk_type != b"IHDR" or length != 13:
+                return None
+            width = int.from_bytes(payload[0:4], "big")
+            height = int.from_bytes(payload[4:8], "big")
+            bit_depth, color_type = payload[8], payload[9]
+            if (not (0 < width <= THUMB_WIDTH and 0 < height <= THUMB_HEIGHT)
+                    or bit_depth != 8 or color_type != 6
+                    or payload[10] != 0 or payload[11] != 0 or payload[12] != 0):
+                return None
+        elif chunk_type == b"IHDR":
+            return None
+        elif chunk_type == b"PLTE":
+            return None
+        elif chunk_type == b"IDAT":
+            if idat_ended:
+                return None
+            saw_idat = True
+            compressed.extend(payload)
+        elif chunk_type == b"IEND":
+            if length != 0 or not saw_idat or end != len(data):
+                return None
+            saw_iend = True
+        else:
+            if saw_idat:
+                idat_ended = True
+            # The normalizer strips every optional chunk and writes PNG32.
+            # Rejecting metadata also prevents compressed profile/text bombs
+            # in a cache file planted between runs.
+            return None
+
+        offset = end
+        if saw_iend:
+            break
+    if not saw_iend or offset != len(data):
+        return None
+
+    row_bytes = width * 4
+    expected = height * (row_bytes + 1)
+    try:
+        decoder = zlib.decompressobj()
+        pixels = decoder.decompress(bytes(compressed), expected + 1)
+        if len(pixels) <= expected:
+            pixels += decoder.flush(expected + 1 - len(pixels))
+    except zlib.error:
+        return None
+    if (len(pixels) != expected or not decoder.eof or decoder.unused_data
+            or decoder.unconsumed_tail):
+        return None
+    if any(pixels[row * (row_bytes + 1)] > 4 for row in range(height)):
+        return None
+    return width, height
+
+
+def _valid_cached_thumb_at(dir_fd, name):
+    path = os.path.join(THUMB_DIR, name)
+    try:
+        data = _read_bytes_at(dir_fd, name, path, MAX_NORMALIZED_THUMB_BYTES)
+    except (OSError, UnsafePath, ValueError):
+        return False
+    return normalized_png_info(data) is not None
+
+
+def _enable_child_subreaper():
+    """Adopt daemonizing decoder descendants so they remain cleanable."""
+    global _subreaper_enabled
+    if _subreaper_enabled:
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    _subreaper_enabled = True
+
+
+def _process_parent_map():
+    """Snapshot Linux process parentage without invoking another command."""
+    parents = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return parents
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name, encoding="utf-8") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            parents[int(name)] = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    return parents
+
+
+def _converter_tree(root_pid, baseline_children):
+    parents = _process_parent_map()
+    roots = {root_pid}
+    roots.update(pid for pid, parent in parents.items()
+                 if parent == os.getpid() and pid not in baseline_children
+                 and pid != _guarded_reaper_pid)
+    tree = set()
+    changed = True
+    while changed:
+        changed = False
+        for pid, parent in parents.items():
+            if pid not in tree and (pid in roots or parent in tree):
+                tree.add(pid)
+                changed = True
+    tree.discard(os.getpid())
+    tree.discard(_guarded_reaper_pid)
+    return tree
+
+
+def _signal_converter_tree(proc, baseline_children, signum):
+    try:
+        os.killpg(proc.pid, signum)
+    except OSError:
+        pass
+    targets = _converter_tree(proc.pid, baseline_children)
+    for pid in targets:
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+    return targets
+
+
+def _reap_adopted(pids, root_pid):
+    for pid in pids:
+        if pid == root_pid:
+            continue
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            pass
+
+
+def _terminate_process_tree(proc, baseline_children, grace=0.5):
+    """TERM, KILL and reap a converter, including daemonized delegates."""
+    targets = _signal_converter_tree(proc, baseline_children, signal.SIGTERM)
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            _reap_adopted(targets, proc.pid)
+            targets = _converter_tree(proc.pid, baseline_children)
+            if not targets:
+                break
+        time.sleep(0.01)
+    targets.update(_signal_converter_tree(proc, baseline_children, signal.SIGKILL))
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    # Once the direct child is reaped, subreaper adoption may expose one last
+    # generation that was hidden behind it in the previous /proc snapshot.
+    targets.update(_converter_tree(proc.pid, baseline_children))
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        _reap_adopted(targets, proc.pid)
+        remaining = _converter_tree(proc.pid, baseline_children)
+        if not remaining:
+            break
+        targets.update(remaining)
+        for pid in remaining:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.01)
+
+
+def run_limited_process(command, timeout, env=None, pass_fds=()):
+    """Run one process tree with a finite wall-clock budget and no output."""
+    _enable_child_subreaper()
+    baseline_children = {pid for pid, parent in _process_parent_map().items()
+                         if parent == os.getpid()}
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            # QML's group reaper must still reach a decoder if
+                            # the shell is torn down before Python can unwind.
+                            start_new_session=not _guarded_process,
+                            env=env, pass_fds=pass_fds)
+    try:
+        return proc.wait(timeout=max(0.01, deadline_remaining(timeout)))
+    except subprocess.TimeoutExpired:
+        return 124
+    finally:
+        # A command-level SIGALRM that lands during the TERM grace period must
+        # be delivered only after the isolated converter tree is gone.
+        cleanup_signals = {signal.SIGALRM, signal.SIGTERM, signal.SIGINT}
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, cleanup_signals)
+        try:
+            _terminate_process_tree(proc, baseline_children)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+
+def _normalize_thumb_at(data, ext, dir_fd, final_name):
+    coder = IMAGE_CODERS.get(ext)
+    if not coder:
+        return False
+    input_fd = output_fd = None
+    input_name = output_name = None
+    try:
+        input_fd, input_name = _create_temp_at(dir_fd, ".input")
+        _write_all(input_fd, data)
+        os.fsync(input_fd)
+        os.close(input_fd)
+        input_fd = None
+
+        # Pre-create the output with O_EXCL in the held directory. ImageMagick
+        # receives that same directory through /proc/self/fd, so a path swap
+        # cannot redirect either side of the conversion.
+        output_fd, output_name = _create_temp_at(dir_fd, ".png")
+        os.close(output_fd)
+        output_fd = None
+        input_path = "/proc/self/fd/%d/%s" % (dir_fd, input_name)
+        output_path = "/proc/self/fd/%d/%s" % (dir_fd, output_name)
+        command = [
+            MAGICK_BIN,
+            "-limit", "thread", "1",
+            "-limit", "memory", "32MiB",
+            "-limit", "map", "64MiB",
+            "-limit", "disk", "0",
+            "-limit", "width", str(MAX_INPUT_IMAGE_DIMENSION),
+            "-limit", "height", str(MAX_INPUT_IMAGE_DIMENSION),
+            "-limit", "area", str(MAX_INPUT_IMAGE_AREA),
+            # ImageMagick accounts for its input and output image, so two is
+            # the smallest usable list while still excluding long sequences.
+            "-limit", "list-length", "2",
+            "-limit", "time", str(IMAGE_TIMEOUT),
+            "-define", "jpeg:size=%dx%d" % (MAX_INPUT_IMAGE_DIMENSION, MAX_INPUT_IMAGE_DIMENSION),
+            "%s:%s[0]" % (coder, input_path),
+            "-auto-orient", "-thumbnail", "%dx%d>" % (THUMB_WIDTH, THUMB_HEIGHT),
+            "-orient", "Undefined", "-strip", "-define", "png:exclude-chunks=all",
+            "PNG32:%s" % output_path,
+        ]
+        env = os.environ.copy()
+        env["MAGICK_TMPDIR"] = THUMB_DIR
+        code = run_limited_process(command, IMAGE_TIMEOUT, env=env, pass_fds=(dir_fd,))
+        if code != 0 or not _valid_cached_thumb_at(dir_fd, output_name):
+            return False
+        os.replace(output_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        output_name = None
+        os.fsync(dir_fd)
+        return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    finally:
+        if input_fd is not None:
+            os.close(input_fd)
+        if output_fd is not None:
+            os.close(output_fd)
+        for name in (input_name, output_name):
+            if name is not None:
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+
+
+def cache_thumb(url):
+    """Download a headline image once and hand back a local path.
+
+    The shell never fetches anything itself, images included: it gets a file
+    to show or an empty string, and a feed with a dead CDN costs one silent
+    failure rather than a broken box in the panel.
+    """
+    url = safe_web_url(url, https_only=True)
+    if not url:
+        return ""
+    name = hashlib.sha256(url.encode()).hexdigest()[:24] + ".png"
+    path = os.path.join(THUMB_DIR, name)
+    dir_fd = None
+    try:
+        dir_fd = _private_dir(THUMB_DIR)
+        if _valid_cached_thumb_at(dir_fd, name):
+            return path
+        data = http_get(url, accept="image/*", max_bytes=MAX_THUMB_BYTES)
+        ext = sniff_image(data or b"")
+        if not ext or not _normalize_thumb_at(data, ext, dir_fd, name):
+            return ""
+        return path
+    except Exception:
+        return ""
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+MAX_FEED_BYTES = 4_000_000
+
+
+def parse_feed(name, url, needs_filter):
+    raw = http_get(url, "application/rss+xml, application/xml, text/xml",
+                   max_bytes=MAX_FEED_BYTES)
+    # ElementTree expands internal entities, which is the whole trick behind
+    # a billion-laughs payload. No legitimate news feed declares entities, so
+    # one that does is simply not parsed.
+    if b"<!ENTITY" in raw[:8192]:
+        raise ValueError("feed declares XML entities")
+    root = ET.fromstring(raw)
+    items = []
+    for item in root.iter():
+        tag = item.tag.split("}")[-1]
+        if tag not in ("item", "entry"):
+            continue
+        title = ""
+        link = ""
+        published = ""
+        for child in item:
+            ctag = child.tag.split("}")[-1]
+            if ctag == "title":
+                title = "".join(child.itertext())[:MAX_TITLE_CHARS * 4].strip()
+            elif ctag == "link":
+                link = bounded_string(child.text or child.get("href") or "", MAX_URL_CHARS).strip()
+            elif ctag in ("pubDate", "published", "updated", "date"):
+                published = bounded_string(child.text or "", 128).strip()
+        if not title:
+            continue
+        if not is_bitcoin_story(title) and (needs_filter or ALT_WORDS.search(title)):
+            continue
+        normalized = normalize_headline({"source": name, "title": clean_text(title), "link": link,
+                                         "image": item_image(item),
+                                         "published": published, "ts": parse_date(published)})
+        if normalized:
+            items.append(normalized)
+        if len(items) >= MAX_FEED_ITEMS:
+            break
+    return items
+
+
+def clean_text(text):
+    text = bounded_string(text, MAX_TITLE_CHARS * 4)
+    text = re.sub(r"<[^>]+>", "", text)
+    for entity, char in (("&amp;", "&"), ("&#39;", "'"), ("&quot;", '"'), ("&lt;", "<"),
+                         ("&gt;", ">"), ("&nbsp;", " "), ("&#8217;", "'"), ("&#8216;", "'"),
+                         ("&hellip;", "…"), ("&#8230;", "…"), ("&#8211;", "–")):
+        text = text.replace(entity, char)
+    return re.sub(r"\s+", " ", text).strip()[:MAX_TITLE_CHARS]
+
+
+def parse_date(value):
+    value = bounded_string(value, 128).strip()
+    if not value:
+        return 0
+    for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%a, %d %b %Y %H:%M:%S %Z",
+                "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(value.replace("GMT", "+0000"), fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return 0
+
+
+def fetch_headlines():
+    seen = set()
+    items = []
+    for name, url, needs_filter in FEEDS:
+        try:
+            for item in parse_feed(name, url, needs_filter):
+                key = re.sub(r"[^a-z0-9]", "", item["title"].lower())[:60]
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append(item)
+                if len(items) >= MAX_HEADLINES * len(FEEDS):
+                    break
+        except Exception:
+            continue  # a dead feed is not a dead newsletter
+    items.sort(key=lambda i: i["ts"], reverse=True)
+    return normalize_headlines(items)
+
+
+# ------------------------------------------------------------------ snapshot
+
+COINGECKO = "https://api.coingecko.com/"
+
+ALL_SOURCES = ("market", "fng", "network")
+
+
+def read_cached(name):
+    entry = read_json(cache_path(name))
+    if isinstance(entry, dict) and entry.get("value") is not None:
+        fetched_at = finite_number(entry.get("fetched_at"), 0, time.time() + 86400) or 0
+        return entry["value"], fetched_at
+    return None, 0
+
+
+def snapshot(currency, force=False, sources=None):
+    """Merged view of every source. `sources` limits what is actually
+    refreshed; anything left out is read straight off disk at whatever age it
+    has, so a price-only poll still returns a complete snapshot and the panel
+    never has to blank a section it was not refreshing."""
+    want = set(sources) if sources else set(ALL_SOURCES)
+
+    market_key = "market-" + currency
+    if "market" in want:
+        market, market_at, market_err = cached(market_key, TTL_MARKET,
+                                               lambda: fetch_market(currency), force,
+                                               url_hint=COINGECKO)
+    else:
+        market, market_at = read_cached(market_key)
+        market_err = ""
+
+    if "fng" in want:
+        fng, fng_at, _ = cached("fng", TTL_FNG, fetch_fng, force)
+    else:
+        fng, fng_at = read_cached("fng")
+
+    if "network" in want:
+        network, net_at, _ = cached("network", TTL_NETWORK, fetch_network, force)
+    else:
+        network, net_at = read_cached("network")
+
+    # Old caches predate the schema limits. Project them onto the same finite
+    # shape as a fresh response before anything reaches stdout or arithmetic.
+    market = normalize_market(market, currency)
+    fng = normalize_fng(fng)
+    network = normalize_network(network)
+
+    return {
+        "currency": currency,
+        "refreshed": sorted(want),
+        "market": market or {},
+        "marketAt": market_at,
+        "error": market_err if not market else "",
+        "fng": fng or {},
+        "fngAt": fng_at,
+        "network": network or {},
+        "networkAt": net_at,
+        "now": time.time(),
+    }
+
+
+# ----------------------------------------------------------------- portfolio
+
+def _read_positions_document():
+    """Read the complete book or fail without projecting/truncating it."""
+    # An install that predates the private-permissions change leaves a
+    # world-readable book behind; tighten it the first time it is read.
+    tighten_file(POSITIONS_FILE)
+    try:
+        text = read_text_nofollow(POSITIONS_FILE, MAX_POSITIONS_FILE_BYTES)
+    except FileNotFoundError:
+        return {"version": 1, "positions": []}
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return {"version": 1, "positions": []}
+        raise UnsafePath("%s cannot be read (%s)" % (POSITIONS_FILE, exc)) from None
+    doc = json_loads(text)
+    if not isinstance(doc, dict):
+        raise ValueError("positions document is not an object")
+    rows = doc.get("positions")
+    if not isinstance(rows, list):
+        raise ValueError("positions is not a list")
+    return doc
+
+
+def load_positions():
+    try:
+        doc = _read_positions_document()
+    except (OSError, UnicodeError, ValueError, RecursionError, UnsafePath):
+        return {"version": 1, "positions": []}
+    positions = []
+    for row in doc["positions"][:MAX_POSITIONS]:
+        normalized = normalize_position(row)
+        if normalized:
+            positions.append(normalized)
+    return {"version": 1, "positions": positions}
+
+
+def load_positions_for_update():
+    """Return the lossless document used by add/rm, rejecting lossy input."""
+    doc = _read_positions_document()
+    if len(doc["positions"]) > MAX_POSITIONS:
+        raise ValueError("positions document exceeds %d entries" % MAX_POSITIONS)
+    return doc
+
+
+def normalize_position(position):
+    if not isinstance(position, dict):
+        return None
+    amount = finite_number(position.get("amount"), 0, 21_000_000)
+    price = finite_number(position.get("price"), 0, 1e15)
+    fee = finite_number(position.get("fee", 0), 0, 1e15)
+    if amount is None or amount <= 0 or price is None or fee is None:
+        return None
+    position_id = display_position_id(position.get("id"))
+    date = bounded_string(position.get("date"), 10)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        date = ""
+    currency = bounded_string(position.get("currency"), 8).lower()
+    if currency not in CURRENCIES:
+        currency = "usd"
+    note = bounded_string(position.get("note"), MAX_NOTE_CHARS)
+    return {"id": position_id, "date": date, "amount": amount, "price": price,
+            "currency": currency, "fee": fee, "note": note}
+
+
+def save_positions(doc):
+    atomic_write(POSITIONS_FILE, json.dumps(doc, indent=2, allow_nan=False) + "\n",
+                  max_bytes=MAX_POSITIONS_FILE_BYTES)
+
+
+def display_position_id(value):
+    raw = value if isinstance(value, str) else str(value if value is not None else "")
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,%d}" % MAX_ID_CHARS, raw):
+        return raw
+    return "legacy-" + hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def shell_state_path():
+    return os.path.join(STATE_DIR, "shell-state.json")
+
+
+def default_shell_state():
+    return {"lastAlertAt": 0, "lastAlertDirection": "", "lastReminderAt": 0,
+            "lastNewsletterDate": ""}
+
+
+def normalize_shell_state(doc):
+    out = default_shell_state()
+    if not isinstance(doc, dict):
+        return out
+    out["lastAlertAt"] = finite_number(doc.get("lastAlertAt"), 0, 10e10) or 0
+    out["lastReminderAt"] = finite_number(doc.get("lastReminderAt"), 0, 10e10) or 0
+    direction = bounded_string(doc.get("lastAlertDirection"), 8)
+    out["lastAlertDirection"] = direction if direction in ("", "up", "down") else ""
+    date = bounded_string(doc.get("lastNewsletterDate"), 10)
+    out["lastNewsletterDate"] = date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) else ""
+    return out
+
+
+def new_id():
+    return "%x-%s" % (int(time.time() * 1000), secrets.token_hex(4))
+
+
+def position_metrics(pos, price):
+    cost = pos["amount"] * pos["price"] + pos.get("fee", 0)
+    value = pos["amount"] * price
+    pl = value - cost
+    return {"cost": cost, "value": value, "pl": pl, "plPct": (pl / cost * 100) if cost else 0.0}
+
+
+def totals(positions, price):
+    btc = sum(p["amount"] for p in positions)
+    cost = sum(p["amount"] * p["price"] + p.get("fee", 0) for p in positions)
+    value = btc * price
+    pl = value - cost
+    return {"btc": btc, "cost": cost, "value": value, "pl": pl,
+            "plPct": (pl / cost * 100) if cost else 0.0,
+            "avgPrice": (cost / btc) if btc else 0.0, "count": len(positions)}
+
+
+# ----------------------------------------------------------------- formatting
+
+SYMBOLS = {"usd": "$", "eur": "€", "gbp": "£", "jpy": "¥", "chf": "CHF ", "cad": "C$",
+           "aud": "A$", "mxn": "MX$", "ars": "AR$", "brl": "R$"}
+
+USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+GREEN, RED, DIM, BOLD, RESET = ("\033[32m", "\033[31m", "\033[2m", "\033[1m", "\033[0m") if USE_COLOR else ("",) * 5
+
+
+def sym(currency):
+    return SYMBOLS.get(currency, currency.upper() + " ")
+
+
+def money(value, currency, decimals=None):
+    if value is None:
+        return "—"
+    if decimals is None:
+        decimals = 0 if abs(value) >= 1000 else 2
+    return "%s%s%s" % ("-" if value < 0 else "", sym(currency), fmt_num(abs(value), decimals))
+
+
+def fmt_num(value, decimals=2):
+    return ("{:,.%df}" % decimals).format(value)
+
+
+def pct(value, decimals=2):
+    if value is None:
+        return "—"
+    return "%+.*f%%" % (decimals, value)
+
+
+def tint(text, value):
+    if not USE_COLOR or value is None:
+        return text
+    return (GREEN if value >= 0 else RED) + text + RESET
+
+
+def fmt_hashrate(value):
+    if not value:
+        return "—"
+    units = ["H/s", "kH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s", "ZH/s"]
+    n, i = float(value), 0
+    while n >= 1000 and i < len(units) - 1:
+        n /= 1000
+        i += 1
+    return "%.0f %s" % (n, units[i]) if n >= 100 else "%.1f %s" % (n, units[i])
+
+
+def halving(height):
+    if not height:
+        return None
+    block = (height // HALVING_INTERVAL + 1) * HALVING_INTERVAL
+    left = block - height
+    return {"block": block, "blocksLeft": left, "days": round(left * 10 / 1440),
+            "subsidy": 50 / (2 ** (height // HALVING_INTERVAL + 1))}
+
+
+def mantra_bank():
+    """Read the phrase bank out of Mantras.js so the CLI and the panel quote
+    the same scripture. Parsing beats duplicating: the arrays are plain JSON
+    once the JS comments and trailing commas are gone."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Mantras.js")
+    banks = {}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_PACKAGED_FILE_BYTES:
+                return banks
+            src = _read_capped_fd(fd, MAX_PACKAGED_FILE_BYTES).decode("utf-8")
+        finally:
+            os.close(fd)
+        for match in re.finditer(r"^var ([A-Z_]+) = \[(.*?)^\]", src, re.S | re.M):
+            name, body = match.group(1), match.group(2)
+            lines = re.findall(r'"((?:[^"\\]|\\.)*)"', body)
+            banks[name] = [line.encode().decode("unicode_escape")[:MAX_TITLE_CHARS]
+                           for line in lines[:256]]
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return banks
+
+
+def pick_mantra(regime, fng_value, seed=None):
+    banks = mantra_bank()
+    if seed is None:
+        seed = int(time.time() // 3600)
+    order = {"moon": "MOON", "up": "UP", "flat": "FLAT", "down": "DOWN", "crash": "CRASH"}
+    if fng_value is not None and fng_value >= 80 and seed % 3 == 1:
+        bank = banks.get("EXTREME_GREED", [])
+    elif fng_value is not None and fng_value <= 20 and seed % 3 == 1:
+        bank = banks.get("EXTREME_FEAR", [])
+    elif seed % 3 == 2:
+        bank = banks.get("HODL", [])
+    else:
+        bank = banks.get(order.get(regime, "FLAT"), [])
+    if not bank:
+        return "HODL."
+    return bank[seed % len(bank)]
+
+
+def regime_of(change24h):
+    if change24h is None:
+        return "flat"
+    if change24h >= 5:
+        return "moon"
+    if change24h >= 1:
+        return "up"
+    if change24h > -1:
+        return "flat"
+    if change24h > -5:
+        return "down"
+    return "crash"
+
+
+# ------------------------------------------------------------------ newsletter
+
+def build_news(currency, force=False, images=True):
+    snap = snapshot(currency, force)
+    headlines, _, _ = cached("news", TTL_NEWS, fetch_headlines, force)
+    headlines = normalize_headlines(headlines)
+    # Every headline the panel lists, not just the first screenful — at ~20KB
+    # each after shrinking, the whole day's set costs less than one untouched
+    # article cover.
+    prune_thumbs()
+    if images:
+        for item in headlines:
+            image_file = cache_thumb(item.get("image", ""))
+            if image_file:
+                item["imageFile"] = image_file
+            else:
+                item.pop("imageFile", None)
+    else:
+        for item in headlines:
+            item.pop("imageFile", None)
+    market = snap["market"]
+    fng = snap["fng"]
+    net = snap["network"]
+    price = market.get("price") or 0
+    doc = load_positions()
+    positions = [p for p in doc["positions"] if isinstance(p, dict) and p.get("amount")]
+    book = totals(positions, price) if positions else None
+
+    return {
+        "date": datetime.now().strftime("%Y-%m-%d"),
+        "generatedAt": time.time(),
+        "currency": currency,
+        "market": market,
+        "fng": fng,
+        "network": net,
+        "halving": halving(net.get("height")),
+        "portfolio": book,
+        "regime": regime_of(market.get("change24h")),
+        "mantra": pick_mantra(regime_of(market.get("change24h")), fng.get("value")),
+        "headlines": headlines,
+    }
+
+
+def news_text(news, width=72):
+    c = news["currency"]
+    m = news["market"]
+    fng = news["fng"]
+    net = news["network"]
+    out = []
+    out.append("%s₿ BITCOIN — %s%s" % (BOLD, news["date"], RESET))
+    out.append("─" * width)
+    out.append("  %s%s%s   %s   24h %s  7d %s  30d %s" % (
+        BOLD, money(m.get("price"), c), RESET,
+        tint(pct(m.get("change24h")), m.get("change24h")),
+        tint(pct(m.get("change24h")), m.get("change24h")),
+        tint(pct(m.get("change7d")), m.get("change7d")),
+        tint(pct(m.get("change30d")), m.get("change30d"))))
+    if m.get("high24h"):
+        out.append("  %srange %s – %s   ATH %s (%s)%s" % (
+            DIM, money(m.get("low24h"), c), money(m.get("high24h"), c),
+            money(m.get("ath"), c), pct(m.get("athChangePct"), 1), RESET))
+    if fng.get("value") is not None:
+        delta = ""
+        if fng.get("yesterday") is not None:
+            delta = " (%+d vs yesterday)" % (fng["value"] - fng["yesterday"])
+        out.append("  Sentiment  %s / 100 — %s%s" % (fng.get("value"), fng.get("label", ""), delta))
+    if news["portfolio"]:
+        b = news["portfolio"]
+        out.append("")
+        out.append("  %sYour book%s  %s BTC · cost %s · now %s" % (
+            BOLD, RESET, fmt_num(b["btc"], 8).rstrip("0").rstrip("."), money(b["cost"], c), money(b["value"], c)))
+        out.append("  %sUnrealized%s %s (%s)   break-even %s" % (
+            BOLD, RESET,
+            tint(("%s%s" % ("+" if b["pl"] >= 0 else "", money(b["pl"], c, 2))), b["pl"]),
+            tint(pct(b["plPct"]), b["plPct"]), money(b["avgPrice"], c)))
+    out.append("")
+    bits = []
+    if net.get("height"):
+        bits.append("block %s" % fmt_num(net["height"], 0))
+    if net.get("feeFast"):
+        bits.append("fee %s sat/vB" % net["feeFast"])
+    if net.get("hashrate"):
+        bits.append("hashrate %s" % fmt_hashrate(net["hashrate"]))
+    if net.get("difficultyChange") is not None:
+        bits.append("difficulty %+.1f%%" % net["difficultyChange"])
+    if bits:
+        out.append("  %sNetwork%s    %s" % (BOLD, RESET, " · ".join(bits)))
+    if news.get("halving"):
+        h = news["halving"]
+        out.append("  %sHalving%s    %s blocks (~%s days) to block %s" % (
+            BOLD, RESET, fmt_num(h["blocksLeft"], 0), fmt_num(h["days"], 0), fmt_num(h["block"], 0)))
+    if news["headlines"]:
+        out.append("")
+        out.append("  %sWHAT HAPPENED%s" % (BOLD, RESET))
+        for item in news["headlines"][:6]:
+            title = item["title"]
+            if len(title) > width - 6:
+                title = title[:width - 7].rstrip() + "…"
+            out.append("  • %s %s(%s)%s" % (title, DIM, item["source"], RESET))
+    out.append("")
+    out.append("  %s%s%s" % (BOLD, news["mantra"], RESET))
+    out.append("")
+    return "\n".join(out)
+
+
+# -------------------------------------------------------------------- status
+
+def status_text(currency, force=False):
+    snap = snapshot(currency, force)
+    m = snap["market"]
+    price = m.get("price") or 0
+    doc = load_positions()
+    positions = sorted([p for p in doc["positions"] if isinstance(p, dict) and p.get("amount")],
+                       key=lambda p: p.get("date", ""), reverse=True)
+    out = []
+    out.append("%s₿ %s%s  %s   %s" % (
+        BOLD, money(price, currency), RESET,
+        tint(pct(m.get("change24h")), m.get("change24h")),
+        "%s%s%s" % (DIM, snap["fng"].get("label", ""), RESET)))
+    if positions:
+        book = totals(positions, price)
+        out.append("")
+        out.append("  %-12s %-12s %-12s %-11s %s" % ("DATE", "AMOUNT", "ENTRY", "VALUE", "P/L"))
+        for p in positions:
+            met = position_metrics(p, price)
+            out.append("  %-12s %-12s %-12s %-11s %s  %s" % (
+                p.get("date", "?"),
+                fmt_num(p["amount"], 8).rstrip("0").rstrip("."),
+                money(p["price"], currency),
+                money(met["value"], currency),
+                tint("%s%s" % ("+" if met["pl"] >= 0 else "", money(met["pl"], currency, 2)), met["pl"]),
+                tint(pct(met["plPct"], 1), met["plPct"])))
+        out.append("")
+        out.append("  %sTOTAL%s %s BTC   cost %s   value %s   %s %s" % (
+            BOLD, RESET, fmt_num(book["btc"], 8).rstrip("0").rstrip("."),
+            money(book["cost"], currency), money(book["value"], currency),
+            tint("%s%s" % ("+" if book["pl"] >= 0 else "", money(book["pl"], currency, 2)), book["pl"]),
+            tint(pct(book["plPct"]), book["plPct"])))
+        out.append("  %sbreak-even %s%s" % (DIM, money(book["avgPrice"], currency), RESET))
+    else:
+        out.append("  %sNo positions yet — hodl add 0.01 62000 2025-03-14%s" % (DIM, RESET))
+    out.append("")
+    out.append("  %s%s%s" % (BOLD, pick_mantra(regime_of(m.get("change24h")), snap["fng"].get("value")), RESET))
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_fetch(args):
+    sources = None
+    if args.sources:
+        sources = [s.strip() for s in args.sources.split(",") if s.strip() in ALL_SOURCES]
+    snap = snapshot(args.currency, args.force, sources)
+    emit_json(snap)
+    return 0 if snap["market"] else 1
+
+
+def cmd_candles(args):
+    rows, fetched_at, err = cached("candles-%s-%d" % (args.currency, args.days),
+                                   candles_ttl(args.days),
+                                   lambda: fetch_candles(args.currency, args.days), args.force,
+                                   url_hint=COINGECKO)
+    rows = normalize_candles(rows)
+    emit_json({"days": args.days, "currency": args.currency, "fetchedAt": fetched_at,
+               "error": "" if rows else err, "candles": rows})
+    return 0 if rows else 1
+
+
+def cmd_news(args):
+    news = build_news(args.currency, args.force, images=not getattr(args, "no_images", False))
+    atomic_write(cache_path("newsletter"), json.dumps(news, allow_nan=False))
+    if args.json:
+        emit_json(news)
+    else:
+        emit_text(news_text(news))
+    return 0
+
+
+def cmd_status(args):
+    if args.json:
+        snap = snapshot(args.currency, args.force)
+        price = snap["market"].get("price") or 0
+        doc = load_positions()
+        positions = [p for p in doc["positions"] if isinstance(p, dict) and p.get("amount")]
+        snap["portfolio"] = totals(positions, price)
+        snap["positions"] = positions
+        emit_json(snap)
+    else:
+        emit_text(status_text(args.currency, args.force))
+    return 0
+
+
+def cmd_price(args):
+    snap = snapshot(args.currency, args.force)
+    m = snap["market"]
+    if not m:
+        emit_text("—")
+        return 1
+    emit_text("%s %s" % (money(m.get("price"), args.currency), pct(m.get("change24h"))))
+    return 0
+
+
+def cmd_add(args):
+    price = args.price
+    if price is None:
+        snap = snapshot(args.currency)
+        price = snap["market"].get("price")
+        if not price:
+            print("No live price available; pass the entry price explicitly.", file=sys.stderr)
+            return 1
+    date = args.date or datetime.now().strftime("%Y-%m-%d")
+    try:
+        parsed_date = datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        print("Date must be YYYY-MM-DD", file=sys.stderr)
+        return 1
+    if parsed_date.date() > datetime.now().date():
+        print("Date cannot be in the future", file=sys.stderr)
+        return 1
+    with exclusive_file_lock(POSITIONS_FILE):
+        doc = load_positions_for_update()
+        if len(doc["positions"]) >= MAX_POSITIONS:
+            print("Position limit reached", file=sys.stderr)
+            return 1
+        entry = {"id": new_id(), "date": date, "amount": float(args.amount), "price": float(price),
+                 "currency": args.currency, "fee": float(args.fee or 0), "note": args.note or ""}
+        doc["positions"].append(entry)
+        save_positions(doc)
+    emit_text("Added %s BTC @ %s on %s (id %s)" % (
+        fmt_num(entry["amount"], 8).rstrip("0").rstrip("."), money(entry["price"], args.currency), date, entry["id"]))
+    return 0
+
+
+def cmd_rm(args):
+    with exclusive_file_lock(POSITIONS_FILE):
+        doc = load_positions_for_update()
+        removed = False
+        for index, position in enumerate(doc["positions"]):
+            if (isinstance(position, dict)
+                    and display_position_id(position.get("id")) == str(args.id)):
+                del doc["positions"][index]
+                removed = True
+                break
+        if not removed:
+            print("No position with id %s" % args.id, file=sys.stderr)
+            return 1
+        save_positions(doc)
+    emit_text("Removed %s" % args.id)
+    return 0
+
+
+def cmd_list(args):
+    doc = load_positions()
+    if args.json:
+        emit_json(doc)
+        return 0
+    if not doc["positions"]:
+        emit_text("No positions yet.")
+        return 0
+    lines = []
+    for p in sorted(doc["positions"], key=lambda p: p.get("date", "")):
+        lines.append("%-10s %-14s %-12s %s" % (p.get("id", "?"), p.get("date", "?"),
+                                                fmt_num(p.get("amount", 0), 8).rstrip("0").rstrip("."),
+                                                money(p.get("price"), p.get("currency", args.currency))))
+    emit_text("\n".join(lines))
+    return 0
+
+
+def cmd_mantra(args):
+    snap = snapshot(args.currency)
+    emit_text(pick_mantra(regime_of(snap["market"].get("change24h")), snap["fng"].get("value"), args.seed))
+    return 0
+
+
+def cmd_shell_state(args):
+    if args.claim is not None:
+        request = json_loads(args.claim)
+        if not isinstance(request, dict):
+            raise ValueError("state claim is not an object")
+        kind = request.get("kind")
+        now = finite_number(request.get("now"), 0, 10e10) or 0
+        path = shell_state_path()
+        with exclusive_file_lock(path):
+            state = normalize_shell_state(read_json(path, {}, MAX_SHELL_STATE_BYTES))
+            claimed = False
+            if kind == "alert":
+                direction = request.get("direction")
+                cooldown = finite_number(request.get("cooldown"), 0, 86400 * 30) or 0
+                if direction in ("up", "down") and (direction != state["lastAlertDirection"]
+                                                     or now - state["lastAlertAt"] >= cooldown):
+                    state["lastAlertAt"] = now
+                    state["lastAlertDirection"] = direction
+                    claimed = True
+            elif kind == "reminder":
+                interval = finite_number(request.get("interval"), 1, 86400 * 30) or 0
+                due = state["lastReminderAt"] > 0 and now >= state["lastReminderAt"] + interval
+                if state["lastReminderAt"] <= 0 or due:
+                    state["lastReminderAt"] = now
+                    claimed = due
+            elif kind == "newsletter":
+                date = bounded_string(request.get("date"), 10)
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) and date > state["lastNewsletterDate"]:
+                    state["lastNewsletterDate"] = date
+                    claimed = True
+            else:
+                raise ValueError("invalid state claim")
+            atomic_write(path, json.dumps(state, allow_nan=False) + "\n",
+                         max_bytes=MAX_SHELL_STATE_BYTES)
+        emit_json({"claimed": claimed, "state": state}, max_bytes=MAX_SHELL_STATE_BYTES)
+        return 0
+    if args.write is not None:
+        raw = args.write.encode("utf-8")
+        if len(raw) > MAX_SHELL_STATE_BYTES:
+            raise ValueError("shell state exceeds %d bytes" % MAX_SHELL_STATE_BYTES)
+        incoming = normalize_shell_state(json_loads(args.write))
+        path = shell_state_path()
+        with exclusive_file_lock(path):
+            current = normalize_shell_state(read_json(path, {}, MAX_SHELL_STATE_BYTES))
+            if incoming["lastAlertAt"] > current["lastAlertAt"]:
+                current["lastAlertAt"] = incoming["lastAlertAt"]
+                current["lastAlertDirection"] = incoming["lastAlertDirection"]
+            current["lastReminderAt"] = max(current["lastReminderAt"],
+                                             incoming["lastReminderAt"])
+            current["lastNewsletterDate"] = max(current["lastNewsletterDate"],
+                                                  incoming["lastNewsletterDate"])
+            atomic_write(path, json.dumps(current, allow_nan=False) + "\n",
+                         max_bytes=MAX_SHELL_STATE_BYTES)
+        emit_json({"ok": True}, max_bytes=4096)
+        return 0
+    state = normalize_shell_state(read_json(shell_state_path(), {}, MAX_SHELL_STATE_BYTES))
+    emit_json(state, max_bytes=MAX_SHELL_STATE_BYTES)
+    return 0
+
+
+def currency_arg(value):
+    code = str(value).lower()
+    if code not in CURRENCIES:
+        raise argparse.ArgumentTypeError("unsupported currency: %s" % bounded_string(code, 16))
+    return code
+
+
+def positive_arg(value):
+    number = finite_number(value, 0, 1e15)
+    if number is None or number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive finite number")
+    return number
+
+
+def nonnegative_arg(value):
+    number = finite_number(value, 0, 1e15)
+    if number is None:
+        raise argparse.ArgumentTypeError("must be a non-negative finite number")
+    return number
+
+
+def bounded_arg(max_chars, label):
+    def parse(value):
+        if len(value) > max_chars:
+            raise argparse.ArgumentTypeError("%s is too long" % label)
+        return value
+    return parse
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="hodl", description=__doc__.splitlines()[0])
+    parser.add_argument("--currency", type=currency_arg,
+                        default=os.environ.get("HODL_CURRENCY", "usd"),
+                        help="fiat currency code (default: usd)")
+    parser.add_argument("--force", action="store_true", help="bypass the disk cache")
+    parser.add_argument("--guarded", action="store_true", help=argparse.SUPPRESS)
+
+    # The same two flags after the subcommand, where anyone would type them.
+    # SUPPRESS keeps an unused flag here from clobbering the value parsed
+    # before the subcommand.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--currency", type=currency_arg, default=argparse.SUPPRESS)
+    common.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
+
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("status", parents=[common], help="price plus your positions and P/L")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("fetch", parents=[common], help="merged market/sentiment/network snapshot as JSON")
+    p.add_argument("--sources", default="",
+                   help="comma-separated subset to refresh (market,fng,network); the rest is read from cache")
+    p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("candles", parents=[common], help="OHLC candles as JSON")
+    p.add_argument("--days", type=int, choices=sorted(TTL_CANDLES), default=7)
+    p.set_defaults(func=cmd_candles)
+
+    p = sub.add_parser("news", parents=[common], help="today's bitcoin digest")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-images", action="store_true",
+                   help="skip downloading the publishers' article artwork")
+    p.set_defaults(func=cmd_news)
+
+    p = sub.add_parser("price", parents=[common], help="one-line price")
+    p.set_defaults(func=cmd_price)
+
+    p = sub.add_parser("add", parents=[common], help="record a buy")
+    p.add_argument("amount", type=positive_arg, help="amount in BTC")
+    p.add_argument("price", type=positive_arg, nargs="?", help="entry price (default: live price)")
+    p.add_argument("date", type=bounded_arg(10, "date"), nargs="?", help="YYYY-MM-DD (default: today)")
+    p.add_argument("--fee", type=nonnegative_arg, default=0)
+    p.add_argument("--note", type=bounded_arg(MAX_NOTE_CHARS, "note"), default="")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("rm", parents=[common], help="remove a position by id")
+    p.add_argument("id", type=bounded_arg(MAX_ID_CHARS, "id"))
+    p.set_defaults(func=cmd_rm)
+
+    p = sub.add_parser("list", parents=[common], help="list stored positions")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("mantra", parents=[common], help="print one bitcoin truth")
+    p.add_argument("--seed", type=int, default=None)
+    p.set_defaults(func=cmd_mantra)
+
+    p = sub.add_parser("shell-state", help=argparse.SUPPRESS)
+    state_action = p.add_mutually_exclusive_group()
+    state_action.add_argument("--write", type=bounded_arg(MAX_SHELL_STATE_BYTES, "shell state"))
+    state_action.add_argument("--claim", type=bounded_arg(MAX_SHELL_STATE_BYTES, "state claim"))
+    p.set_defaults(func=cmd_shell_state)
+
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        args.command = "status"
+        args.func = cmd_status
+        args.json = False
+    if args.guarded:
+        _enter_guarded_process_group()
+    signal.signal(signal.SIGTERM, _termination_requested)
+    start_deadline(COMMAND_DEADLINES.get(args.command, DEFAULT_DEADLINE))
+    ensure_dirs()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    exit_code = 1
+    try:
+        exit_code = main()
+    except UnsafePath as exc:
+        print("hodl: %s" % exc, file=sys.stderr)
+        exit_code = 2
+    except (OutputTooLarge, ValueError) as exc:
+        print("hodl: %s" % exc, file=sys.stderr)
+        exit_code = 2
+    except DeadlineExceeded:
+        if _guarded_process:
+            _signal_guarded_tree(signal.SIGTERM)
+        print("hodl: command deadline exceeded", file=sys.stderr)
+        exit_code = 124
+    except Terminated as exc:
+        exit_code = 128 + exc.signum
+    except KeyboardInterrupt:
+        exit_code = 130
+    finally:
+        clear_deadline()
+    sys.exit(exit_code)

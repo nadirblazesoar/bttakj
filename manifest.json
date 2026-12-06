@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.alvaroeds.hodl",
+  "name": "HODL · Bitcoin Tracker",
+  "version": "1.0.4",
+  "author": "Alvaro Enrique",
+  "license": "MIT",
+  "description": "Bitcoin (BTC) price and crypto portfolio tracker for Omarchy: monitor cryptocurrency holdings, cost basis, portfolio value, profit and loss (PnL), candlestick charts, market sentiment, price alerts, chain stats and Bitcoin news.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "HODL · Bitcoin Tracker",
+    "description": "Track Bitcoin price, BTC holdings, cost basis and unrealized profit or loss from the Omarchy bar, with charts, alerts, sentiment, chain stats and news.",
+    "category": "Info",
+    "aliases": [
+      "bitcoin",
+      "btc",
+      "hodl",
+      "crypto",
+      "cryptocurrency",
+      "portfolio",
+      "portfolio tracker",
+      "holdings",
+      "price tracker",
+      "profit and loss",
+      "pnl",
+      "investment tracker",
+      "finance"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "currency": "USD",
+      "refreshSeconds": 60,
+      "barDisplay": "Price + change",
+      "colors": "Green / red",
+      "alertPercent": 5,
+      "hodlReminderHours": 6,
+      "newsletterHour": 9,
+      "notifications": true,
+      "sections": {
+        "chart": true,
+        "book": true,
+        "sentiment": true,
+        "network": true
+      },
+      "newsImages": true
+    },
+    "schema": [
+      {
+        "key": "currency",
+        "type": "enum",
+        "label": "Currency",
+        "options": [
+          "USD",
+          "EUR",
+          "GBP",
+          "CHF",
+          "JPY",
+          "CAD",
+          "AUD",
+          "MXN",
+          "ARS",
+          "BRL"
+        ],
+        "defaultValue": "USD"
+      },
+      {
+        "key": "barDisplay",
+        "type": "enum",
+        "label": "Bar shows",
+        "options": [
+          "Price",
+          "Price + change",
+          "Change only",
+          "Profit / loss",
+          "Portfolio value"
+        ],
+        "defaultValue": "Price + change"
+      },
+      {
+        "key": "colors",
+        "type": "enum",
+        "label": "Up / down colors",
+        "options": [
+          "Green / red",
+          "Theme"
+        ],
+        "defaultValue": "Green / red",
+        "description": "Theme uses the accent and urgent colors of the current Omarchy theme instead of literal green and red."
+      },
+      {
+        "key": "refreshSeconds",
+        "type": "integer",
+        "label": "Price refresh (seconds)",
+        "min": 30,
+        "max": 3600,
+        "step": 15,
+        "defaultValue": 60
+      },
+      {
+        "key": "alertPercent",
+        "type": "integer",
+        "label": "Alert when 24h move exceeds (%)",
+        "min": 0,
+        "max": 50,
+        "step": 1,
+        "defaultValue": 5,
+        "description": "0 disables move alerts."
+      },
+      {
+        "key": "hodlReminderHours",
+        "type": "integer",
+        "label": "HODL reminder every (hours)",
+        "min": 0,
+        "max": 24,
+        "step": 1,
+        "defaultValue": 6,
+        "description": "0 disables the reminder. You will regret disabling the reminder."
+      },
+      {
+        "key": "newsletterHour",
+        "type": "integer",
+        "label": "Daily digest hour",
+        "min": 0,
+        "max": 23,
+        "step": 1,
+        "defaultValue": 9
+      },
+      {
+        "key": "newsImages",
+        "type": "boolean",
+        "label": "Article images in the digest",
+        "defaultValue": true,
+        "description": "Downloads the artwork each publisher ships in its own feed, cached locally and never shared. Turn it off for a text-only digest."
+      },
+      {
+        "key": "notifications",
+        "type": "boolean",
+        "label": "Desktop notifications",
+        "defaultValue": true
+      }
+    ]
+  },
+  "homepage": "https://github.com/alvaroeds/omarchy-hodl",
+  "repository": "https://github.com/alvaroeds/omarchy-hodl"
+}
